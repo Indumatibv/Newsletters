@@ -597,29 +597,211 @@ async def direct_nse_pdf_download(pdf_url: str, save_path: str):
         logging.error("NSE Direct download error: %s", e)
         return False
 
+# async def scrape_nse(task, week_start, week_end):
+#     logging.info("NSE LISTED COMPANIES SCRAPER -> %s", task["url"])
+
+#     # 1) Crawl page using Crawl4AI
+#     async with AsyncWebCrawler(config=BROWSER_CONFIG) as crawler:
+#     # async with AsyncWebCrawler() as crawler:
+#         result = await crawler.arun(url=task["url"])
+
+#     soup = BeautifulSoup(result.html, "html.parser")
+#     rows = soup.select("table tbody tr")
+#     logging.info("NSE rows detected: %d", len(rows))
+
+#     if not rows:
+#         logging.error("No rows found on NSE page")
+#         return
+
+#     # top_10 = rows[:10]
+#     # logging.info("Processing top 10 NSE circulars")
+
+#     # -------- LOOP --------
+#     # for row in top_10:
+#     for row in rows:
+#         cols = row.find_all("td")
+#         if len(cols) < 2:
+#             continue
+
+#         title = cols[0].get_text(strip=True)
+#         normalized_title = normalize_title_for_compare(title)
+
+#         if normalized_title in BSE_TITLES_NORMALIZED:
+#             logging.info(
+#                 "Skipping NSE circular (already downloaded from BSE): %s",
+#                 title
+#             )
+#             continue
+
+#         # Extract date
+#         text = cols[1].get_text(" ", strip=True)
+#         date_match = re.search(r"\d{2}/\d{2}/\d{4}", text)
+#         if not date_match:
+#             logging.warning("Bad date format: %s", text)
+#             continue
+
+#         dt = datetime.strptime(date_match.group(), "%d/%m/%Y")
+
+#         # Week filter
+#         if not (week_start <= dt <= week_end):
+#             logging.info("Skipping %s (outside week)", dt.date())
+#             continue
+
+#         # Extract PDF viewer URL
+#         a = cols[1].find("a", href=True)
+#         if not a:
+#             logging.warning("No link for %s", title)
+#             continue
+
+#         pdf_url = a["href"]
+#         if pdf_url.startswith("//"):
+#             pdf_url = "https:" + pdf_url
+
+#         logging.info("NSE PDF URL: %s", pdf_url)
+
+#         # -------- DIRECT DOWNLOAD (NO SELENIUM) --------
+#         year = str(dt.year)
+#         month_full = dt.strftime("%B")
+
+#         save_dir = ensure_year_month_structure(
+#             BASE_PATH, task["category"], task["subfolder"], year, month_full
+#         )
+
+#         # filename = sanitize_filename(title)
+#         filename = safe_pdf_filename(title, pdf_url)
+
+#         file_path = os.path.join(save_dir, filename)
+
+#         success = await direct_nse_pdf_download(pdf_url, file_path)
+
+#         if not success:
+#             logging.error("NSE direct PDF failed: %s", pdf_url)
+#             continue
+
+#         logging.info("NSE PDF Saved -> %s", file_path)
+
+#         # Record in final Excel
+#         ALL_DOWNLOADED.append({
+#             "Verticals": task["category"],
+#             "SubCategory": task["subfolder"],
+#             "Year": year,
+#             "Month": month_full,
+#             "IssueDate": dt.strftime("%Y-%m-%d"),
+#             "Title": title,
+#             "PDF_URL": pdf_url,
+#             "File Name": filename,
+#             "Path": file_path
+#         })
+
+#     logging.info("NSE LISTED COMPANIES -> DONE")
+
+
+
 async def scrape_nse(task, week_start, week_end):
     logging.info("NSE LISTED COMPANIES SCRAPER -> %s", task["url"])
 
-    # 1) Crawl page using Crawl4AI
-    async with AsyncWebCrawler(config=BROWSER_CONFIG) as crawler:
-    # async with AsyncWebCrawler() as crawler:
-        result = await crawler.arun(url=task["url"])
+    html = None
 
-    soup = BeautifulSoup(result.html, "html.parser")
+    # 1. Try Crawl4AI first
+    try:
+        logging.info("NSE: Trying Crawl4AI...")
+
+        async with AsyncWebCrawler(config=BROWSER_CONFIG) as crawler:
+            result = await crawler.arun(url=task["url"])
+
+        if result and result.html:
+            soup = BeautifulSoup(result.html, "html.parser")
+            rows = soup.select("table tbody tr")
+
+            if rows:
+                html = result.html
+                logging.info(
+                    "NSE: Crawl4AI successful. Rows: %d", len(rows)
+                )
+            else:
+                logging.warning("NSE: Crawl4AI returned no table rows.")
+
+    except Exception as e:
+        logging.warning("NSE Crawl4AI failed: %s", e)
+
+    # 2. Selenium fallback
+    if not html:
+        logging.info("NSE: Trying Selenium fallback...")
+
+        driver = None
+
+        try:
+            if _UC_AVAILABLE:
+                opts = uc.ChromeOptions()
+                opts.add_argument("--no-sandbox")
+                opts.add_argument("--disable-dev-shm-usage")
+                opts.add_argument("--disable-blink-features=AutomationControlled")
+
+                driver = uc.Chrome(
+                    options=opts,
+                    version_main=CHROME_MAJOR_VERSION
+                )
+            else:
+                opts = webdriver.ChromeOptions()
+                opts.add_argument("--no-sandbox")
+                opts.add_argument("--disable-dev-shm-usage")
+                opts.add_argument("--disable-blink-features=AutomationControlled")
+                opts.add_experimental_option(
+                    "excludeSwitches", ["enable-automation"]
+                )
+                opts.add_experimental_option(
+                    "useAutomationExtension", False
+                )
+
+                driver = webdriver.Chrome(options=opts)
+
+            driver.set_page_load_timeout(60)
+            driver.get(task["url"])
+
+            logging.info("NSE Selenium: Waiting for table...")
+
+            WebDriverWait(driver, 40).until(
+                lambda d: len(
+                    d.find_elements(By.CSS_SELECTOR, "table tbody tr")
+                ) > 0
+            )
+
+            html = driver.page_source
+
+            logging.info("NSE: Selenium page loaded successfully.")
+
+        except Exception as e:
+            logging.exception("NSE Selenium failed: %s", e)
+            html = None
+
+        finally:
+            if driver:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+
+    # 3. Parse listing page
+    if not html:
+        logging.error("NSE: Both Crawl4AI and Selenium failed.")
+        return
+
+    soup = BeautifulSoup(html, "html.parser")
     rows = soup.select("table tbody tr")
+
+    if not rows:
+        rows = soup.select("table tr")
+
     logging.info("NSE rows detected: %d", len(rows))
 
     if not rows:
         logging.error("No rows found on NSE page")
         return
 
-    # top_10 = rows[:10]
-    # logging.info("Processing top 10 NSE circulars")
-
-    # -------- LOOP --------
-    # for row in top_10:
+    # 4. Process circulars
     for row in rows:
         cols = row.find_all("td")
+
         if len(cols) < 2:
             continue
 
@@ -636,6 +818,7 @@ async def scrape_nse(task, week_start, week_end):
         # Extract date
         text = cols[1].get_text(" ", strip=True)
         date_match = re.search(r"\d{2}/\d{2}/\d{4}", text)
+
         if not date_match:
             logging.warning("Bad date format: %s", text)
             continue
@@ -649,27 +832,34 @@ async def scrape_nse(task, week_start, week_end):
 
         # Extract PDF viewer URL
         a = cols[1].find("a", href=True)
+
         if not a:
             logging.warning("No link for %s", title)
             continue
 
         pdf_url = a["href"]
+
         if pdf_url.startswith("//"):
             pdf_url = "https:" + pdf_url
 
+        elif pdf_url.startswith("/"):
+            pdf_url = urljoin("https://www.nseindia.com", pdf_url)
+
         logging.info("NSE PDF URL: %s", pdf_url)
 
-        # -------- DIRECT DOWNLOAD (NO SELENIUM) --------
+        # Direct PDF download
         year = str(dt.year)
         month_full = dt.strftime("%B")
 
         save_dir = ensure_year_month_structure(
-            BASE_PATH, task["category"], task["subfolder"], year, month_full
+            BASE_PATH,
+            task["category"],
+            task["subfolder"],
+            year,
+            month_full
         )
 
-        # filename = sanitize_filename(title)
         filename = safe_pdf_filename(title, pdf_url)
-
         file_path = os.path.join(save_dir, filename)
 
         success = await direct_nse_pdf_download(pdf_url, file_path)
@@ -680,7 +870,6 @@ async def scrape_nse(task, week_start, week_end):
 
         logging.info("NSE PDF Saved -> %s", file_path)
 
-        # Record in final Excel
         ALL_DOWNLOADED.append({
             "Verticals": task["category"],
             "SubCategory": task["subfolder"],
@@ -694,6 +883,7 @@ async def scrape_nse(task, week_start, week_end):
         })
 
     logging.info("NSE LISTED COMPANIES -> DONE")
+
 
 # BSE_DOWNLOADS_DIR = os.path.expanduser("~/Downloads")
 def get_latest_bse_pdf(download_dir, existing, wait_seconds=15) -> str | None:
@@ -1506,7 +1696,7 @@ async def main():
     # TARGET_MONTH = None
 
     TARGET_YEAR  = 2026
-    TARGET_MONTH = 10
+    TARGET_MONTH = 11
     month_start, month_end = get_month_range(TARGET_YEAR, TARGET_MONTH)
 
     tasks = load_link_tasks_from_excel()
